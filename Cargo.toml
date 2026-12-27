@@ -19,20 +19,20 @@ license = false
 eula = false
 
 [dependencies]
-mimalloc = "0.1.52"
-anyhow = "1.0.104"
+mimalloc = "3.7.3"
+anyhow = "1.0.105"
 lexopt = "0.3.2"
-signal-hook = "0.4.4"
+signal-hook = "0.4.6"
 crossbeam-channel = "0.5.17"
 crossbeam-deque = "0.8"
 crossbeam-utils = "0.8"
 governor = { version = "0.10", default-features = false, features = ["std", "quanta"] }
-rustix = { version = "1.1.5", features = ["fs", "process"] }
-libc = "0.2.189"
+rustix = { version = "1.1.7", features = ["fs", "process"] }
+libc = "0.2.192"
 globset = "0.4.19"
-regex = "1.13.1"
+regex = "1.13.2"
 normpath = "1.5.2"
-itertools = "0.15.0"
+itertools = "0.16.0"
 
 [dev-dependencies]
 tempfile = "3"
