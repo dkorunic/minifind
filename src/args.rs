@@ -53,7 +53,14 @@ pub struct Args {
     /// File name (full path) matching regular expression (`-r`/`--regex`).
     pub regex: Option<Vec<String>>,
 
-    /// Case-insensitive matching (`-i`/`--case-insensitive`).
+    /// Always case-insensitive additions to `name`, `path_glob` and `lname`
+    /// (`-iname`, `-ipath`/`-iwholename`, `-ilname`).
+    pub iname: Vec<String>,
+    pub ipath_glob: Vec<String>,
+    pub ilname: Vec<String>,
+
+    /// Case-insensitive matching of every glob and regex
+    /// (`-i`/`--case-insensitive`).
     pub case_insensitive: bool,
 
     /// Filter matches by type (`-t`/`--file-type`).
@@ -114,7 +121,8 @@ minimal find reimplementation
 Usage: minifind [OPTIONS] <PATH>...
 
 Arguments:
-  <PATH>...  Paths to traverse (must be existing directories)
+  <PATH>...  Paths to traverse (must be existing directories; symlinks are
+             resolved and results printed as absolute paths)
 
 Options:
   -f, --follow-symlinks    Follow symlinks [aliases: -L, -follow]
@@ -125,8 +133,8 @@ Options:
       --min-depth <N>      Minimum depth to emit (shallower entries are skipped) [alias: -mindepth]
   -s, --max-scan-rate <N>  Max directories scanned per second (0 = unlimited)
       --max-results <N>    Stop after the first N results (0 = unlimited)
-  -n, --name <GLOB>        File-name globbing pattern (repeatable; conflicts with --regex) [aliases: -name; -iname adds -i]
-  -r, --regex <RE>         Full-path regular expression (repeatable; conflicts with --name) [aliases: -regex; -iregex adds -i]
+  -n, --name <GLOB>        File-name globbing pattern (repeatable; conflicts with --regex) [aliases: -name; -iname ignores case]
+  -r, --regex <RE>         Full-path regular expression (repeatable; conflicts with --name) [aliases: -regex; -iregex ignores case]
   -i, --case-insensitive   Case-insensitive glob/regex matching
   -E, --exclude <GLOB>     Exclude entries whose name matches GLOB; matched directories are pruned (repeatable)
   -0, --null               Terminate each path with NUL instead of newline [aliases: -print0, --print0]
@@ -144,8 +152,8 @@ Options:
       --inum <[+-]N>       Filter by inode number [alias: -inum]
       --newer, --anewer, --cnewer <FILE>  Entry's m/a/c-time is newer than FILE's mtime [aliases: -newer/-anewer/-cnewer]
       --nouser, --nogroup  Owner uid/gid resolves to no passwd/group entry [aliases: -nouser/-nogroup]
-      --path, --wholename <GLOB>  Glob over the full path (* crosses /) [aliases: -path/-wholename; -ipath/-iwholename add -i]
-      --lname <GLOB>       Glob over a symlink's target [alias: -lname; -ilname adds -i]
+      --path, --wholename <GLOB>  Glob over the full path (* crosses /) [aliases: -path/-wholename; -ipath/-iwholename ignore case]
+      --lname <GLOB>       Glob over a symlink's target [alias: -lname; -ilname ignores case]
       --readable, --writable, --executable  Filter by access (real uid/gid) [aliases: -readable/-writable/-executable]
       --quit               Stop after the first match (= --max-results 1) [alias: -quit]
       --idle               Run unobtrusively: idle CPU + I/O scheduling, nice +19, 2 threads (Linux)
@@ -189,7 +197,8 @@ fn default_threads() -> usize {
 /// Process-exit-free so it can be unit-tested directly.
 // Length is one `match` arm per supported option; splitting the arms across
 // helpers would scatter the flag table that is easiest to audit in one place.
-#[allow(clippy::too_many_lines)]
+// `lname`/`iname` are named after their flags.
+#[allow(clippy::too_many_lines, clippy::similar_names)]
 fn parse_inner<I>(args: I) -> Result<Outcome, Error>
 where
     I: IntoIterator,
@@ -239,6 +248,11 @@ where
             Some("-executable") => std::ffi::OsString::from("--executable"),
             Some("-nouser") => std::ffi::OsString::from("--nouser"),
             Some("-nogroup") => std::ffi::OsString::from("--nogroup"),
+            // unsupported, but lexopt would read these as `-n ot` etc. and
+            // silently filter on the wrong name; the long form is rejected
+            Some("-not") => std::ffi::OsString::from("--not"),
+            Some("-nowarn") => std::ffi::OsString::from("--nowarn"),
+            Some("-noleaf") => std::ffi::OsString::from("--noleaf"),
             Some("-quit") => std::ffi::OsString::from("--quit"),
             Some("-print") => std::ffi::OsString::from("--print"),
             Some("-ignore_readdir_race") => {
@@ -274,6 +288,10 @@ where
     let mut meta = meta::Predicates::default();
     let mut path_glob: Vec<String> = Vec::new();
     let mut lname: Vec<String> = Vec::new();
+    let mut iname: Vec<String> = Vec::new();
+    let mut ipath_glob: Vec<String> = Vec::new();
+    let mut ilname: Vec<String> = Vec::new();
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut access: u8 = 0;
     let mut path: Vec<PathBuf> = Vec::new();
 
@@ -318,15 +336,11 @@ where
             Short('i') | Long("case-insensitive") => {
                 case_insensitive = true;
             }
-            // -iname/-iregex = matcher + case-insensitivity; since --name and
-            // --regex are exclusive, the global flag affects only the one used
-            Long("iname") => {
-                case_insensitive = true;
-                name.push(val_str(&mut parser)?);
-            }
+            // unlike -i, the -iname family ignores case for its own pattern
+            // only
+            Long("iname") => iname.push(val_str(&mut parser)?),
             Long("iregex") => {
-                case_insensitive = true;
-                regex.push(val_str(&mut parser)?);
+                regex.push(format!("(?i){}", val_str(&mut parser)?));
             }
             Short('t') | Long("file-type") => {
                 file_type.push(parse_file_type(&parser.value()?.string()?)?);
@@ -340,8 +354,7 @@ where
             // work everywhere; mode/owner are Unix-only (no mode bits on the
             // fallback leaf), so absent off-Unix → "unexpected option".
             Long("size") => {
-                meta.size =
-                    Some(meta::SizePred::parse(&parser.value()?.string()?)?);
+                meta.size.push(meta::SizePred::parse(&val_str(&mut parser)?)?);
             }
             Long("mtime") => meta.times.push(meta::TimePred::mtime(
                 &val_str(&mut parser)?,
@@ -369,39 +382,34 @@ where
             )?),
             #[cfg(unix)]
             Long("perm") => {
-                meta.perm =
-                    Some(meta::PermPred::parse(&parser.value()?.string()?)?);
+                meta.perm.push(meta::PermPred::parse(&val_str(&mut parser)?)?);
             }
             #[cfg(unix)]
             Long("uid") => {
-                meta.uid =
-                    Some(meta::IdPred::parse(&parser.value()?.string()?)?);
+                meta.uid.push(meta::IdPred::parse(&val_str(&mut parser)?)?);
             }
             #[cfg(unix)]
             Long("gid") => {
-                meta.gid =
-                    Some(meta::IdPred::parse(&parser.value()?.string()?)?);
+                meta.gid.push(meta::IdPred::parse(&val_str(&mut parser)?)?);
             }
             #[cfg(unix)]
             Long("user") => {
                 let id = meta::resolve_user(&parser.value()?.string()?)?;
-                meta.uid = Some(meta::IdPred::exact(id));
+                meta.uid.push(meta::IdPred::exact(id));
             }
             #[cfg(unix)]
             Long("group") => {
                 let id = meta::resolve_group(&parser.value()?.string()?)?;
-                meta.gid = Some(meta::IdPred::exact(id));
+                meta.gid.push(meta::IdPred::exact(id));
             }
             // -links/-inum read Unix stat fields (nlink/ino); Unix-only.
             #[cfg(unix)]
             Long("links") => {
-                meta.links =
-                    Some(meta::IdPred::parse(&parser.value()?.string()?)?);
+                meta.links.push(meta::IdPred::parse(&val_str(&mut parser)?)?);
             }
             #[cfg(unix)]
             Long("inum") => {
-                meta.inum =
-                    Some(meta::IdPred::parse(&parser.value()?.string()?)?);
+                meta.inum.push(meta::IdPred::parse(&val_str(&mut parser)?)?);
             }
             // -newer family: stat the reference file once, here.
             Long("newer") => meta.newer.push(meta::NewerPred::newer(
@@ -418,20 +426,16 @@ where
             Long("nouser") => meta.nouser = true,
             #[cfg(unix)]
             Long("nogroup") => meta.nogroup = true,
-            // full-path globs; -ipath/-iwholename add case-insensitivity
+            // full-path globs
             Long("path" | "wholename") => {
                 path_glob.push(val_str(&mut parser)?);
             }
             Long("ipath" | "iwholename") => {
-                case_insensitive = true;
-                path_glob.push(val_str(&mut parser)?);
+                ipath_glob.push(val_str(&mut parser)?);
             }
-            // symlink-target globs; -ilname adds case-insensitivity
+            // symlink-target globs
             Long("lname") => lname.push(val_str(&mut parser)?),
-            Long("ilname") => {
-                case_insensitive = true;
-                lname.push(val_str(&mut parser)?);
-            }
+            Long("ilname") => ilname.push(val_str(&mut parser)?),
             // access checks via faccessat (real uid/gid); Unix-only.
             #[cfg(unix)]
             Long("readable") => access |= meta::access::READ,
@@ -450,12 +454,13 @@ where
             Short('0') | Long("null" | "print0") => {
                 null = true;
             }
-            Value(val) => path.push(parse_paths(&val.string()?)?),
+            Value(val) => path.push(parse_paths(Path::new(&val))?),
             _ => return Err(arg.unexpected().into()),
         }
     }
 
-    if !name.is_empty() && !regex.is_empty() {
+    let by_name = !name.is_empty() || !iname.is_empty();
+    if by_name && !regex.is_empty() {
         return Err(anyhow!(
             "the argument '--name' cannot be used with '--regex'"
         ));
@@ -487,6 +492,9 @@ where
         max_scan_rate,
         max_results,
         name: (!name.is_empty()).then_some(name),
+        iname,
+        ipath_glob,
+        ilname,
         regex: (!regex.is_empty()).then_some(regex),
         case_insensitive,
         file_type,
@@ -557,13 +565,11 @@ fn parse_threads(x: &str) -> Result<usize, Error> {
 }
 
 /// Parses a path argument, requiring an existing directory and normalizing it.
-fn parse_paths(x: &str) -> Result<PathBuf, Error> {
-    let p = Path::new(x);
-
+fn parse_paths(p: &Path) -> Result<PathBuf, Error> {
     if p.is_dir() {
         Ok(p.normalize()?.into_path_buf())
     } else {
-        Err(anyhow!("'{x}' is not an existing directory"))
+        Err(anyhow!("'{}' is not an existing directory", p.display()))
     }
 }
 
@@ -698,7 +704,8 @@ mod tests {
         assert!(run(&["-path", "*/x", &dir]).path_glob.is_some());
         assert!(run(&["-wholename", "*/x", &dir]).path_glob.is_some());
         let a = run(&["-ipath", "*/X", &dir]);
-        assert!(a.path_glob.is_some() && a.case_insensitive);
+        assert_eq!(a.ipath_glob, ["*/X"]);
+        assert!(a.path_glob.is_none() && !a.case_insensitive);
     }
 
     #[test]
@@ -706,7 +713,8 @@ mod tests {
         let dir = tmp_dir();
         assert!(run(&["-lname", "*.so", &dir]).lname.is_some());
         let a = run(&["-ilname", "*.SO", &dir]);
-        assert!(a.lname.is_some() && a.case_insensitive);
+        assert_eq!(a.ilname, ["*.SO"]);
+        assert!(a.lname.is_none() && !a.case_insensitive);
     }
 
     #[test]
@@ -715,6 +723,42 @@ mod tests {
         // an existing path is a valid reference; a missing one errors
         assert_eq!(run(&["-newer", &dir, &dir]).meta.newer.len(), 1);
         assert!(parse_argv(&["-newer", "/no/such/ref", &dir]).is_err());
+    }
+
+    #[test]
+    fn test_parse_inner_rejects_find_no_options() {
+        // must not be read as `-n ot`, `-n owarn`, `-n oleaf`
+        let dir = tmp_dir();
+        for opt in ["-not", "-nowarn", "-noleaf"] {
+            assert!(parse_argv(&[opt, &dir]).is_err(), "{opt}");
+        }
+        // an attached value is still fine
+        assert_eq!(run(&["-node*", &dir]).name, Some(vec!["ode*".into()]));
+    }
+
+    #[test]
+    fn test_parse_inner_repeated_predicates_accumulate() {
+        let dir = tmp_dir();
+        let a = run(&["-size", "+1k", "-size", "-10k", &dir]);
+        assert_eq!(a.meta.size.len(), 2);
+        #[cfg(unix)]
+        {
+            let a = run(&[
+                "-perm", "-100", "-perm", "-400", "-uid", "+1", "-user", "0",
+                "-gid", "+1", "-gid", "-9", "-links", "+1", "-links", "-9",
+                "-inum", "+1", "-inum", "-9", &dir,
+            ]);
+            let m = &a.meta;
+            for n in [
+                m.perm.len(),
+                m.uid.len(),
+                m.gid.len(),
+                m.links.len(),
+                m.inum.len(),
+            ] {
+                assert_eq!(n, 2);
+            }
+        }
     }
 
     #[test]
@@ -734,8 +778,8 @@ mod tests {
     #[test]
     fn test_parse_inner_links_inum_aliases() {
         let dir = tmp_dir();
-        assert!(run(&["-links", "2", &dir]).meta.links.is_some());
-        assert!(run(&["-inum", "+0", &dir]).meta.inum.is_some());
+        assert_eq!(run(&["-links", "2", &dir]).meta.links.len(), 1);
+        assert_eq!(run(&["-inum", "+0", &dir]).meta.inum.len(), 1);
     }
 
     #[cfg(unix)]
@@ -762,19 +806,20 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_inner_iname_sets_name_and_case_insensitive() {
+    fn test_parse_inner_iname_is_scoped_to_its_pattern() {
         let dir = tmp_dir();
         let a = run(&["-iname", "*.RS", &dir]);
-        assert_eq!(a.name, Some(vec!["*.RS".to_string()]));
-        assert!(a.case_insensitive);
+        assert_eq!(a.iname, ["*.RS"]);
+        assert!(a.name.is_none() && !a.case_insensitive);
+        assert!(parse_argv(&["-iname", "a", "-regex", "b", &dir]).is_err());
     }
 
     #[test]
-    fn test_parse_inner_iregex_sets_regex_and_case_insensitive() {
+    fn test_parse_inner_iregex_is_scoped_to_its_pattern() {
         let dir = tmp_dir();
         let a = run(&["-iregex", ".*", &dir]);
-        assert_eq!(a.regex, Some(vec![".*".to_string()]));
-        assert!(a.case_insensitive);
+        assert_eq!(a.regex, Some(vec!["(?i).*".to_string()]));
+        assert!(!a.case_insensitive);
     }
 
     #[test]
@@ -1046,26 +1091,26 @@ mod tests {
     #[test]
     fn test_parse_paths_valid_dir() {
         let tmp = std::env::temp_dir();
-        let result = parse_paths(tmp.to_str().unwrap());
+        let result = parse_paths(Path::new(tmp.to_str().unwrap()));
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_parse_paths_normalizes() {
         let tmp = std::env::temp_dir();
-        let result = parse_paths(tmp.to_str().unwrap()).unwrap();
+        let result = parse_paths(Path::new(tmp.to_str().unwrap())).unwrap();
         assert!(result.is_dir());
     }
 
     #[test]
     fn test_parse_paths_nonexistent() {
-        assert!(parse_paths("/nonexistent/xyz/abc123").is_err());
+        assert!(parse_paths(Path::new("/nonexistent/xyz/abc123")).is_err());
     }
 
     #[test]
     fn test_parse_paths_file_not_dir() {
         // /etc/hosts exists on macOS and Linux but is not a directory
-        assert!(parse_paths("/etc/hosts").is_err());
+        assert!(parse_paths(Path::new("/etc/hosts")).is_err());
     }
 
     #[test]
@@ -1123,7 +1168,8 @@ mod tests {
         let name = tmp.path().file_name().unwrap();
         // Construct: <parent>/<name>/../<name> — contains a redundant ".."
         let with_dotdot = parent.join(name).join("..").join(name);
-        let result = parse_paths(with_dotdot.to_str().unwrap()).unwrap();
+        let result =
+            parse_paths(Path::new(with_dotdot.to_str().unwrap())).unwrap();
         assert!(
             !result.components().any(|c| matches!(c, Component::ParentDir)),
             "normalized path must not contain .. components"

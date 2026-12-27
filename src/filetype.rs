@@ -54,22 +54,38 @@ impl FileType {
         }
 
         // `--empty` alone implies both files and directories
-        if empty && selected & (FT_FILE | FT_DIRECTORY) == 0 {
+        if empty && selected == 0 {
             selected |= FT_FILE | FT_DIRECTORY;
         }
 
         Self { selected, empty }
     }
 
+    /// Whether `ty` is one of the selected types.
+    #[inline]
+    #[must_use]
+    pub fn selects(self, ty: EntryType) -> bool {
+        Self::type_bit(ty) & self.selected != 0
+    }
+
     /// Whether an entry of `ty` at `path` should be skipped.
     #[inline]
     #[must_use]
     pub fn ignore_filetype(self, ty: EntryType, path: &Path) -> bool {
-        if Self::type_bit(ty) & self.selected == 0 {
+        if !self.selects(ty) {
             return true;
         }
-        // emptiness check last: it costs an extra stat/`read_dir`
-        self.empty && !Self::is_empty(path, ty == EntryType::Dir)
+        if !self.empty {
+            return false;
+        }
+        // only files and directories can be empty; checked last, as it costs
+        // an extra stat/`read_dir`
+        match ty {
+            EntryType::File | EntryType::Dir => {
+                !Self::is_empty(path, ty == EntryType::Dir)
+            }
+            _ => true,
+        }
     }
 
     #[inline]
@@ -149,6 +165,23 @@ mod tests {
         let f = ft(&[args::FileType::Empty]);
         assert!(f.empty);
         assert_eq!(f.selected, FT_FILE | FT_DIRECTORY);
+    }
+
+    #[test]
+    fn empty_never_matches_other_types() {
+        // a zero-length target must not make a symlink or FIFO "empty"
+        let tmp = TempDir::new().unwrap();
+        let zero = tmp.path().join("zero");
+        fs::write(&zero, b"").unwrap();
+        for (sel, ty) in [
+            (args::FileType::Symlink, EntryType::Symlink),
+            (args::FileType::Pipe, EntryType::Fifo),
+        ] {
+            let f = ft(&[args::FileType::Empty, sel]);
+            assert!(f.ignore_filetype(ty, &zero), "{ty:?}");
+            // the explicit type also rules out the implied file/dir
+            assert!(f.ignore_filetype(EntryType::File, &zero));
+        }
     }
 
     #[test]

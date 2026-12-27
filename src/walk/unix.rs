@@ -4,10 +4,10 @@
 //! Unix leaf I/O for the walker: getdents-based directory listing via rustix.
 //!
 //! Children are opened and stat'd *relative to their parent directory fd*
-//! ([`DirFd`]), which the walker shares down the queue as `Arc<DirFd>`. The
-//! anchor fd is only ever an `openat`/`statat` lookup target — never iterated
-//! (`Dir::read_from` opens its own fd), so a sibling worker stat'ing through
-//! the same description cannot disturb a concurrent iteration.
+//! ([`DirFd`]), which the walker shares down the queue as `Arc<DirFd>`. That
+//! same fd is also iterated on Linux, by exactly one worker: `openat`/`statat`
+//! lookups never touch the directory offset, so siblings resolving names
+//! through the fd cannot disturb the iteration, and no second open is needed.
 
 use crate::filetype::EntryType;
 use crate::meta::{self, Meta};
@@ -17,37 +17,22 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 
 /// A shareable open-directory anchor: one fd, refcounted by the walker via
 /// `Arc` so children can `openat`/`statat` relative to it.
 pub(crate) type DirFd = OwnedFd;
 
-/// Counts opens that fell back to an absolute-path open — the EMFILE/ENFILE
-/// fd-exhaustion backstop (and the test seam). Zero on a healthy walk, where
-/// every open is anchored on the parent fd.
-pub(crate) static ABS_FALLBACK_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-/// Test seam: force every child open onto the absolute-path fallback so the
-/// fallback can be exercised deterministically without exhausting fds.
+/// Test seam: makes every parent-relative open fail with `EMFILE`, to exercise
+/// the walker's retry deterministically.
 #[cfg(test)]
-pub(crate) static FORCE_ABS_FALLBACK: std::sync::atomic::AtomicBool =
+pub(crate) static FORCE_FD_EXHAUSTION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(test)]
-pub(crate) fn abs_fallback_count() -> usize {
-    ABS_FALLBACK_COUNT.load(Ordering::Relaxed)
-}
-
-#[cfg(test)]
-pub(crate) fn reset_abs_fallback_count() {
-    ABS_FALLBACK_COUNT.store(0, Ordering::Relaxed);
-}
-
-#[cfg(test)]
-pub(crate) fn set_force_abs_fallback(on: bool) {
-    FORCE_ABS_FALLBACK.store(on, Ordering::Relaxed);
+/// Whether `err` means the process or system ran out of file descriptors — a
+/// transient condition the walker retries rather than reports.
+pub(crate) fn fd_exhausted(err: &io::Error) -> bool {
+    matches!(Errno::from_io_error(err), Some(Errno::MFILE | Errno::NFILE))
 }
 
 fn dir_flags(follow: bool) -> OFlags {
@@ -73,40 +58,25 @@ pub(crate) fn path_id(path: &Path) -> io::Result<(u64, u64)> {
     Ok((st.st_dev as u64, st.st_ino as u64))
 }
 
-/// Opens a command-line root by absolute path. `follow` resolves a final
-/// symlink (roots behave like `find(1)`); deeper dirs use `O_NOFOLLOW`.
-pub(crate) fn open_root(path: &Path, follow: bool) -> io::Result<DirFd> {
+/// Opens a directory by absolute path: a command-line root, or a child whose
+/// parent fd was given up under fd exhaustion. `follow` resolves a final
+/// symlink; real subdirectories use `O_NOFOLLOW`.
+pub(crate) fn open_path(path: &Path, follow: bool) -> io::Result<DirFd> {
     Ok(fs::openat(CWD, path, dir_flags(follow), Mode::empty())?)
 }
 
 /// Opens a child directory relative to its parent's fd — closing the
-/// intermediate-component swap window an absolute reopen leaves open. On fd
-/// exhaustion (`EMFILE`/`ENFILE`) it falls back to an absolute open of `full`
-/// as a completeness backstop: same fd cost, weaker TOCTOU, counted in
-/// [`ABS_FALLBACK_COUNT`].
+/// intermediate-component swap window an absolute reopen leaves open.
 pub(crate) fn open_child(
     parent: &DirFd,
     leaf: &OsStr,
-    full: &Path,
     follow: bool,
 ) -> io::Result<DirFd> {
-    let flags = dir_flags(follow);
     #[cfg(test)]
-    if FORCE_ABS_FALLBACK.load(Ordering::Relaxed) {
-        return open_abs(full, flags);
+    if FORCE_FD_EXHAUSTION.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(Errno::MFILE.into());
     }
-    match fs::openat(parent, leaf, flags, Mode::empty()) {
-        Ok(fd) => Ok(fd),
-        Err(e) if e == Errno::MFILE || e == Errno::NFILE => {
-            open_abs(full, flags)
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-
-fn open_abs(full: &Path, flags: OFlags) -> io::Result<DirFd> {
-    ABS_FALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
-    Ok(fs::openat(CWD, full, flags, Mode::empty())?)
+    Ok(fs::openat(parent, leaf, dir_flags(follow), Mode::empty())?)
 }
 
 /// `(dev, ino)` of an open directory (for same-fs and loop checks). Widening
@@ -117,20 +87,30 @@ pub(crate) fn dir_id(fd: &DirFd) -> io::Result<(u64, u64)> {
     Ok((st.st_dev as u64, st.st_ino as u64))
 }
 
-/// Invokes `f` for each entry (excluding `.`/`..`) with its full path — built
-/// directly from the raw name, no intermediate `OsString` or collected `Vec` —
-/// and its resolved type, stopping early when `f` returns `false`.
+/// Invokes `f` with the raw name and resolved type of each entry (excluding
+/// `.`/`..`), stopping early when `f` returns `false`. The name borrows the
+/// read buffer, so rejected entries cost no allocation. Must be called at most
+/// once per `fd`, as it consumes the directory offset.
 ///
 /// `DT_UNKNOWN` is resolved with a `statat` relative to the directory fd
 /// (cheaper and TOCTOU-consistent with the anchored open); an entry whose type
 /// cannot be resolved is skipped.
 pub(crate) fn for_each_entry(
     fd: &DirFd,
-    parent: &Path,
-    mut f: impl FnMut(PathBuf, &OsStr, EntryType) -> bool,
+    mut f: impl FnMut(&OsStr, EntryType) -> bool,
 ) -> io::Result<()> {
-    let dir = fs::Dir::read_from(fd)?;
-    for entry in dir {
+    #[cfg(target_os = "linux")]
+    let mut buf: Vec<u8> = Vec::with_capacity(32 * 1024);
+    #[cfg(target_os = "linux")]
+    let mut dir = fs::RawDir::new(fd, buf.spare_capacity_mut());
+    // Reopens the directory. Iterating a dup of the shared fd instead saves a
+    // syscall but made macOS walks 60% slower (measured).
+    #[cfg(not(target_os = "linux"))]
+    let mut dir = fs::Dir::read_from(fd)?;
+
+    // RawDir lends its entries, so it is no Iterator for a `for` loop
+    #[allow(clippy::while_let_on_iterator)]
+    while let Some(entry) = dir.next() {
         let entry = entry?;
         let bytes = entry.file_name().to_bytes();
         if bytes == b"." || bytes == b".." {
@@ -139,14 +119,12 @@ pub(crate) fn for_each_entry(
         let name = OsStr::from_bytes(bytes);
         let ty = match map_type(entry.file_type()) {
             Some(t) => t,
-            None => match statat_type(fd, name) {
+            None => match type_at(fd, name, false) {
                 Ok(t) => t,
                 Err(_) => continue,
             },
         };
-        // `name` borrows the dir-stream buffer (valid this call); the caller
-        // reuses it for the leaf-relative statx
-        if !f(parent.join(name), name, ty) {
+        if !f(name, ty) {
             break;
         }
     }
@@ -185,9 +163,9 @@ fn do_stat(
     let sx = fs::statx(dirfd, path, flags, to_statx_flags(mask))?;
     Ok(Meta {
         size: sx.stx_size,
-        mtime: sx.stx_mtime.tv_sec,
-        ctime: sx.stx_ctime.tv_sec,
-        atime: sx.stx_atime.tv_sec,
+        mtime: (sx.stx_mtime.tv_sec, sx.stx_mtime.tv_nsec),
+        ctime: (sx.stx_ctime.tv_sec, sx.stx_ctime.tv_nsec),
+        atime: (sx.stx_atime.tv_sec, sx.stx_atime.tv_nsec),
         mode: u32::from(sx.stx_mode),
         uid: sx.stx_uid,
         gid: sx.stx_gid,
@@ -227,12 +205,18 @@ fn do_stat(
     _mask: u32,
 ) -> io::Result<Meta> {
     let st = fs::statat(dirfd, path, stat_flags(follow))?;
+    #[cfg(not(target_os = "netbsd"))]
+    let nsec = [st.st_mtime_nsec, st.st_ctime_nsec, st.st_atime_nsec];
+    #[cfg(target_os = "netbsd")]
+    let nsec = [st.st_mtimensec, st.st_ctimensec, st.st_atimensec];
+    // always below 1e9
+    let [mns, cns, ans] = nsec.map(|n| u32::try_from(n).unwrap_or(0));
     Ok(Meta {
         // off_t is signed but stat never reports a negative size
         size: u64::try_from(st.st_size).unwrap_or(0),
-        mtime: st.st_mtime as i64,
-        ctime: st.st_ctime as i64,
-        atime: st.st_atime as i64,
+        mtime: (st.st_mtime as i64, mns),
+        ctime: (st.st_ctime as i64, cns),
+        atime: (st.st_atime as i64, ans),
         mode: u32::from(st.st_mode),
         uid: st.st_uid,
         gid: st.st_gid,
@@ -295,10 +279,14 @@ fn do_readlink(
     Some(OsStr::from_bytes(target.to_bytes()).to_owned())
 }
 
-/// Resolves a `DT_UNKNOWN` entry's own type via a `statat` relative to its
-/// directory fd.
-fn statat_type(dir: &DirFd, name: &OsStr) -> io::Result<EntryType> {
-    let st = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+/// An entry's type via a `statat` relative to its directory fd; `follow`
+/// yields the type of a symlink's target.
+pub(crate) fn type_at(
+    dir: &DirFd,
+    name: &OsStr,
+    follow: bool,
+) -> io::Result<EntryType> {
+    let st = fs::statat(dir, name, stat_flags(follow))?;
     map_type(RFileType::from_raw_mode(st.st_mode))
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
 }
@@ -319,19 +307,19 @@ fn map_type(ft: RFileType) -> Option<EntryType> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tempfile::TempDir;
 
-    // Locks the fd-sharing invariant: a sibling stat on the shared fd must not
-    // perturb iteration (Dir::read_from iterates its own openat(".") fd).
+    // Locks the fd-sharing invariant: a sibling stat through the very fd being
+    // iterated must not perturb the iteration.
     #[test]
     fn concurrent_statat_does_not_perturb_iteration() {
         let tmp = TempDir::new().unwrap();
-        for i in 0..200 {
+        for i in 0..5000 {
             std::fs::write(tmp.path().join(format!("f{i}")), b"x").unwrap();
         }
-        let dir = Arc::new(open_root(tmp.path(), false).unwrap());
+        let dir = Arc::new(open_path(tmp.path(), false).unwrap());
 
         let stop = Arc::new(AtomicBool::new(false));
         let hammer = {
@@ -347,8 +335,8 @@ mod tests {
         };
 
         let mut names = Vec::new();
-        for_each_entry(&dir, tmp.path(), |path, _leaf, _ty| {
-            names.push(path.file_name().unwrap().to_owned());
+        for_each_entry(&dir, |name, _ty| {
+            names.push(name.to_owned());
             true
         })
         .unwrap();
@@ -357,7 +345,6 @@ mod tests {
         hammer.join().unwrap();
 
         names.sort();
-        names.dedup();
-        assert_eq!(names.len(), 200, "iteration set must be unperturbed");
+        assert_eq!(names.len(), 5000, "iteration set must be unperturbed");
     }
 }

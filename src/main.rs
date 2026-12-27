@@ -4,6 +4,7 @@
 use anyhow::Error;
 use mimalloc::MiMalloc;
 use std::io;
+use std::process::ExitCode;
 use std::thread;
 
 use minifind::args::Args;
@@ -12,7 +13,7 @@ use minifind::args::Args;
 static GLOBAL: MiMalloc = MiMalloc;
 
 /// Binary entry point: wires parsed CLI args into the library pipeline.
-fn main() -> Result<(), Error> {
+fn main() -> Result<ExitCode, Error> {
     let args = Args::parse();
 
     // honor the requested thread count, but warn past the core count
@@ -39,5 +40,6 @@ fn main() -> Result<(), Error> {
     }
 
     // defer locking stdout to the output thread (StdoutLock is not Send)
-    minifind::run(&args, || io::stdout().lock())
+    let summary = minifind::run(&args, || io::stdout().lock())?;
+    Ok(ExitCode::from(summary.exit_code()))
 }

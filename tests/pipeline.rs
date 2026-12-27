@@ -49,6 +49,9 @@ fn base_args(paths: Vec<PathBuf>, file_type: Vec<FileType>) -> Args {
         file_type,
         meta: minifind::meta::Predicates::default(),
         path_glob: None,
+        iname: vec![],
+        ipath_glob: vec![],
+        ilname: vec![],
         lname: None,
         access: 0,
         exclude: None,
@@ -352,7 +355,7 @@ fn size_predicate_filters_by_bytes() {
     let mut args =
         base_args(vec![tmp.path().to_path_buf()], vec![FileType::File]);
     // > 1 KiB: only the 5000-byte file
-    args.meta.size = Some(SizePred::parse("+1k").unwrap());
+    args.meta.size = vec![SizePred::parse("+1k").unwrap()];
     let results = run_capture(&args);
     assert!(results.iter().any(|p| p.ends_with("big.bin")));
     assert!(!results.iter().any(|p| p.ends_with("small.bin")));
@@ -390,12 +393,12 @@ fn perm_predicate_matches_mode_bits() {
 
     let mut args =
         base_args(vec![tmp.path().to_path_buf()], vec![FileType::File]);
-    args.meta.perm = Some(PermPred::parse("600").unwrap());
+    args.meta.perm = vec![PermPred::parse("600").unwrap()];
     assert!(run_capture(&args).iter().any(|p| p.ends_with("secret")));
 
     let mut args =
         base_args(vec![tmp.path().to_path_buf()], vec![FileType::File]);
-    args.meta.perm = Some(PermPred::parse("644").unwrap());
+    args.meta.perm = vec![PermPred::parse("644").unwrap()];
     assert!(!run_capture(&args).iter().any(|p| p.ends_with("secret")));
 }
 
@@ -411,13 +414,13 @@ fn uid_predicate_matches_owner() {
 
     let mut args =
         base_args(vec![tmp.path().to_path_buf()], vec![FileType::File]);
-    args.meta.uid = Some(IdPred::exact(uid));
+    args.meta.uid = vec![IdPred::exact(uid)];
     assert!(run_capture(&args).iter().any(|p| p.ends_with("owned")));
 
     // a uid that is definitely not the owner's
     let mut args =
         base_args(vec![tmp.path().to_path_buf()], vec![FileType::File]);
-    args.meta.uid = Some(IdPred::exact(uid.wrapping_add(1)));
+    args.meta.uid = vec![IdPred::exact(uid.wrapping_add(1))];
     assert!(!run_capture(&args).iter().any(|p| p.ends_with("owned")));
 }
 
@@ -462,7 +465,7 @@ fn links_predicate_matches_hardlink_count() {
     std::fs::write(tmp.path().join("solo"), b"x").unwrap(); // nlink 1
     let mut args =
         base_args(vec![tmp.path().to_path_buf()], vec![FileType::File]);
-    args.meta.links = Some(minifind::meta::IdPred::parse("2").unwrap());
+    args.meta.links = vec![minifind::meta::IdPred::parse("2").unwrap()];
     let results = run_capture(&args);
     assert!(!results.iter().any(|p| p.ends_with("solo")));
     assert_eq!(
@@ -485,7 +488,7 @@ fn inum_predicate_matches_inode() {
     let mut args =
         base_args(vec![tmp.path().to_path_buf()], vec![FileType::File]);
     args.meta.inum =
-        Some(minifind::meta::IdPred::parse(&ino.to_string()).unwrap());
+        vec![minifind::meta::IdPred::parse(&ino.to_string()).unwrap()];
     let results = run_capture(&args);
     assert!(results.iter().any(|p| p.ends_with("f")));
 }
@@ -575,4 +578,22 @@ fn output_unchanged_under_scan_rate_limit() {
     let limited = run_capture(&args);
 
     assert_eq!(baseline, limited);
+}
+
+#[test]
+fn write_failure_is_returned() {
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk on fire"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let tmp = TempDir::new().unwrap();
+    let args =
+        base_args(vec![tmp.path().to_path_buf()], vec![FileType::Directory]);
+    let err = minifind::run(&args, || Broken).unwrap_err();
+    assert!(format!("{err:#}").contains("disk on fire"));
 }

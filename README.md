@@ -30,7 +30,15 @@ the walk stopped after the first match (`--quit`) or N matches
 safe piping into `xargs -0`. Most flags also accept their find-style spellings
 (`-name`, `-type`, `-size`, `-perm`, `-newer`, …).
 
-By default, symlinks are not followed and filesystem boundaries are not
+Repeating a metadata option narrows the match, so `-size +1k -size -10k` is a
+range. Files and directories that can't be examined are reported on stderr and
+make the exit status 1; a walk interrupted by a signal exits with 128 plus the
+signal number.
+
+Starting paths are resolved first, so unlike `find`, a symlink given as a
+starting path is walked and results are always printed as absolute paths.
+
+By default, symlinks found during the walk are not followed and filesystem boundaries are not
 crossed. The thread count defaults to the number of available CPU cores. The
 metadata predicates are the only ones that require a `stat`, and it is paid
 lazily — only when such a predicate is set, and only for entries that pass the
@@ -66,7 +74,8 @@ minimal find reimplementation
 Usage: minifind [OPTIONS] <PATH>...
 
 Arguments:
-  <PATH>...  Paths to traverse (must be existing directories)
+  <PATH>...  Paths to traverse (must be existing directories; symlinks are
+             resolved and results printed as absolute paths)
 
 Options:
   -f, --follow-symlinks    Follow symlinks [aliases: -L, -follow]
@@ -77,8 +86,8 @@ Options:
       --min-depth <N>      Minimum depth to emit (shallower entries are skipped) [alias: -mindepth]
   -s, --max-scan-rate <N>  Max directories scanned per second (0 = unlimited)
       --max-results <N>    Stop after the first N results (0 = unlimited)
-  -n, --name <GLOB>        File-name globbing pattern (repeatable; conflicts with --regex) [aliases: -name; -iname adds -i]
-  -r, --regex <RE>         Full-path regular expression (repeatable; conflicts with --name) [aliases: -regex; -iregex adds -i]
+  -n, --name <GLOB>        File-name globbing pattern (repeatable; conflicts with --regex) [aliases: -name; -iname ignores case]
+  -r, --regex <RE>         Full-path regular expression (repeatable; conflicts with --name) [aliases: -regex; -iregex ignores case]
   -i, --case-insensitive   Case-insensitive glob/regex matching
   -E, --exclude <GLOB>     Exclude entries whose name matches GLOB; matched directories are pruned (repeatable)
   -0, --null               Terminate each path with NUL instead of newline [aliases: -print0, --print0]
@@ -96,8 +105,8 @@ Options:
       --inum <[+-]N>       Filter by inode number [alias: -inum]
       --newer, --anewer, --cnewer <FILE>  Entry's m/a/c-time is newer than FILE's mtime [aliases: -newer/-anewer/-cnewer]
       --nouser, --nogroup  Owner uid/gid resolves to no passwd/group entry [aliases: -nouser/-nogroup]
-      --path, --wholename <GLOB>  Glob over the full path (* crosses /) [aliases: -path/-wholename; -ipath/-iwholename add -i]
-      --lname <GLOB>       Glob over a symlink's target [alias: -lname; -ilname adds -i]
+      --path, --wholename <GLOB>  Glob over the full path (* crosses /) [aliases: -path/-wholename; -ipath/-iwholename ignore case]
+      --lname <GLOB>       Glob over a symlink's target [alias: -lname; -ilname ignores case]
       --readable, --writable, --executable  Filter by access (real uid/gid) [aliases: -readable/-writable/-executable]
       --quit               Stop after the first match (= --max-results 1) [alias: -quit]
       --idle               Run unobtrusively: idle CPU + I/O scheduling, nice +19, 2 threads (Linux)

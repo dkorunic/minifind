@@ -43,14 +43,37 @@ pub mod access {
     pub const EXEC: u8 = 1 << 2;
 }
 
+/// `(seconds, nanoseconds)` since the epoch; tuple order is time order, and
+/// the nanoseconds always count forward (so pre-epoch times sort correctly).
+pub type Timestamp = (i64, u32);
+
+/// Converts a [`SystemTime`](std::time::SystemTime) on either side of the
+/// epoch.
+#[must_use]
+pub fn timestamp(t: std::time::SystemTime) -> Timestamp {
+    let secs = |d: std::time::Duration| {
+        i64::try_from(d.as_secs()).unwrap_or(i64::MAX)
+    };
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (secs(d), d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            match d.subsec_nanos() {
+                0 => (-secs(d), 0),
+                ns => (-secs(d) - 1, 1_000_000_000 - ns),
+            }
+        }
+    }
+}
+
 /// Stat fields a predicate may read. The platform leaf fills the masked ones;
 /// the rest are unspecified and never observed.
 #[derive(Debug, Clone, Copy)]
 pub struct Meta {
     pub size: u64,
-    pub mtime: i64,
-    pub ctime: i64,
-    pub atime: i64,
+    pub mtime: Timestamp,
+    pub ctime: Timestamp,
+    pub atime: Timestamp,
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
@@ -76,6 +99,10 @@ impl Comparison {
             } else {
                 (Comparison::Exact, s)
             };
+        // i64's own parser would accept a second sign (`+-1`, `++0`)
+        if !num.starts_with(|c: char| c.is_ascii_digit()) {
+            return Err(anyhow!("invalid number '{s}'"));
+        }
         let v: i64 =
             num.parse().map_err(|_| anyhow!("invalid number '{s}'"))?;
         Ok(ctor(v))
@@ -189,12 +216,13 @@ impl TimePred {
     }
 
     fn matches(&self, m: &Meta, now: i64) -> bool {
-        let t = match self.field {
+        let (t, _) = match self.field {
             TimeField::Mtime => m.mtime,
             TimeField::Ctime => m.ctime,
             TimeField::Atime => m.atime,
         };
-        self.cmp.matches((now - t) / self.unit_secs)
+        // floor, not truncate: a time in the future is age -1, never age 0
+        self.cmp.matches(now.saturating_sub(t).div_euclid(self.unit_secs))
     }
 }
 
@@ -380,26 +408,26 @@ impl IdPred {
 
 /// `-newer FILE` / `-anewer` / `-cnewer`: the entry's m/a/c-time is strictly
 /// newer than the reference file's **modification** time (captured once at
-/// parse). find compares whole seconds.
+/// parse), at the full nanosecond resolution, like find.
 #[derive(Debug, Clone, Copy)]
 pub struct NewerPred {
-    ref_mtime: i64,
+    ref_mtime: Timestamp,
     field: TimeField,
 }
 
 impl NewerPred {
     #[must_use]
-    pub fn newer(ref_mtime: i64) -> Self {
+    pub fn newer(ref_mtime: Timestamp) -> Self {
         NewerPred { ref_mtime, field: TimeField::Mtime }
     }
 
     #[must_use]
-    pub fn anewer(ref_mtime: i64) -> Self {
+    pub fn anewer(ref_mtime: Timestamp) -> Self {
         NewerPred { ref_mtime, field: TimeField::Atime }
     }
 
     #[must_use]
-    pub fn cnewer(ref_mtime: i64) -> Self {
+    pub fn cnewer(ref_mtime: Timestamp) -> Self {
         NewerPred { ref_mtime, field: TimeField::Ctime }
     }
 
@@ -413,34 +441,29 @@ impl NewerPred {
     }
 }
 
-/// Modification time (whole seconds since the epoch) of `path`, the reference
-/// for the `-newer` family.
+/// Modification time of `path`, the reference for the `-newer` family.
 ///
 /// # Errors
 ///
 /// If `path` can't be stat'd or its mtime is unavailable.
-pub fn file_mtime(path: &std::path::Path) -> Result<i64, Error> {
-    use std::time::UNIX_EPOCH;
-    let mtime =
-        std::fs::metadata(path).and_then(|m| m.modified()).map_err(|e| {
-            anyhow!("cannot stat reference file '{}': {e}", path.display())
-        })?;
-    Ok(mtime
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)))
+pub fn file_mtime(path: &std::path::Path) -> Result<Timestamp, Error> {
+    std::fs::metadata(path).and_then(|m| m.modified()).map(timestamp).map_err(
+        |e| anyhow!("cannot stat reference file '{}': {e}", path.display()),
+    )
 }
 
 /// All active metadata predicates for one run. Built at arg-parse; the walker
-/// consults it only when [`is_active`](Self::is_active).
+/// consults it only when [`is_active`](Self::is_active). Repeated options are
+/// combined with AND like find's (`-size +1k -size -10k` is a range), hence the `Vec`s.
 #[derive(Debug, Default, Clone)]
 pub struct Predicates {
-    pub size: Option<SizePred>,
+    pub size: Vec<SizePred>,
     pub times: Vec<TimePred>,
-    pub perm: Option<PermPred>,
-    pub uid: Option<IdPred>,
-    pub gid: Option<IdPred>,
-    pub links: Option<IdPred>,
-    pub inum: Option<IdPred>,
+    pub perm: Vec<PermPred>,
+    pub uid: Vec<IdPred>,
+    pub gid: Vec<IdPred>,
+    pub links: Vec<IdPred>,
+    pub inum: Vec<IdPred>,
     pub newer: Vec<NewerPred>,
     /// `-nouser` / `-nogroup`: the uid/gid resolves to no NSS entry. Evaluated
     /// in the visitor (needs a reverse lookup with a per-thread cache), not in
@@ -453,13 +476,13 @@ impl Predicates {
     /// Whether any predicate is set (gates the entire stat path).
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.size.is_some()
+        !self.size.is_empty()
             || !self.times.is_empty()
-            || self.perm.is_some()
-            || self.uid.is_some()
-            || self.gid.is_some()
-            || self.links.is_some()
-            || self.inum.is_some()
+            || !self.perm.is_empty()
+            || !self.uid.is_empty()
+            || !self.gid.is_empty()
+            || !self.links.is_empty()
+            || !self.inum.is_empty()
             || !self.newer.is_empty()
             || self.nouser
             || self.nogroup
@@ -469,7 +492,7 @@ impl Predicates {
     #[must_use]
     pub fn mask(&self) -> u32 {
         let mut m = 0;
-        if self.size.is_some() {
+        if !self.size.is_empty() {
             m |= mask::SIZE;
         }
         for t in &self.times {
@@ -478,19 +501,19 @@ impl Predicates {
         for n in &self.newer {
             m |= time_field_mask(n.field);
         }
-        if self.perm.is_some() {
+        if !self.perm.is_empty() {
             m |= mask::MODE;
         }
-        if self.uid.is_some() || self.nouser {
+        if !self.uid.is_empty() || self.nouser {
             m |= mask::UID;
         }
-        if self.gid.is_some() || self.nogroup {
+        if !self.gid.is_empty() || self.nogroup {
             m |= mask::GID;
         }
-        if self.links.is_some() {
+        if !self.links.is_empty() {
             m |= mask::NLINK;
         }
-        if self.inum.is_some() {
+        if !self.inum.is_empty() {
             m |= mask::INO;
         }
         m
@@ -500,47 +523,14 @@ impl Predicates {
     /// the time predicates).
     #[must_use]
     pub fn matches(&self, meta: &Meta, now: i64) -> bool {
-        if let Some(s) = &self.size {
-            if !s.matches(meta.size) {
-                return false;
-            }
-        }
-        for t in &self.times {
-            if !t.matches(meta, now) {
-                return false;
-            }
-        }
-        if let Some(p) = &self.perm {
-            if !p.matches(meta.mode) {
-                return false;
-            }
-        }
-        if let Some(u) = &self.uid {
-            if !u.matches(u64::from(meta.uid)) {
-                return false;
-            }
-        }
-        if let Some(g) = &self.gid {
-            if !g.matches(u64::from(meta.gid)) {
-                return false;
-            }
-        }
-        if let Some(l) = &self.links {
-            if !l.matches(meta.nlink) {
-                return false;
-            }
-        }
-        if let Some(i) = &self.inum {
-            if !i.matches(meta.ino) {
-                return false;
-            }
-        }
-        for n in &self.newer {
-            if !n.matches(meta) {
-                return false;
-            }
-        }
-        true
+        self.size.iter().all(|p| p.matches(meta.size))
+            && self.times.iter().all(|p| p.matches(meta, now))
+            && self.perm.iter().all(|p| p.matches(meta.mode))
+            && self.uid.iter().all(|p| p.matches(u64::from(meta.uid)))
+            && self.gid.iter().all(|p| p.matches(u64::from(meta.gid)))
+            && self.links.iter().all(|p| p.matches(meta.nlink))
+            && self.inum.iter().all(|p| p.matches(meta.ino))
+            && self.newer.iter().all(|p| p.matches(meta))
     }
 }
 
@@ -747,9 +737,9 @@ mod tests {
     fn meta() -> Meta {
         Meta {
             size: 0,
-            mtime: 0,
-            ctime: 0,
-            atime: 0,
+            mtime: (0, 0),
+            ctime: (0, 0),
+            atime: (0, 0),
             mode: 0,
             uid: 0,
             gid: 0,
@@ -766,7 +756,9 @@ mod tests {
         assert!(!Comparison::parse("+5").unwrap().matches(5));
         assert!(Comparison::parse("-5").unwrap().matches(4));
         assert!(!Comparison::parse("-5").unwrap().matches(5));
-        assert!(Comparison::parse("bad").is_err());
+        for bad in ["bad", "", "+", "-", "+-1", "++0", "-+1", "--1", "1+"] {
+            assert!(Comparison::parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -798,23 +790,34 @@ mod tests {
         let mut m = meta();
         let now = 100 * DAY;
         // modified exactly 2 days ago
-        m.mtime = now - 2 * DAY;
+        m.mtime = (now - 2 * DAY, 0);
         assert!(TimePred::mtime("2", DAY).unwrap().matches(&m, now));
         // "+1" means at least two days ago
         assert!(TimePred::mtime("+1", DAY).unwrap().matches(&m, now));
         // modified 12h ago: 0 days elapsed → matches "-1", not "1"
-        m.mtime = now - DAY / 2;
+        m.mtime = (now - DAY / 2, 0);
         assert!(TimePred::mtime("-1", DAY).unwrap().matches(&m, now));
         assert!(!TimePred::mtime("1", DAY).unwrap().matches(&m, now));
+    }
+
+    #[test]
+    fn future_times_have_negative_age() {
+        let now = 100 * DAY;
+        let mut m = meta();
+        m.mtime = (now + 3600, 0);
+        let matches = |s| TimePred::mtime(s, DAY).unwrap().matches(&m, now);
+        assert!(!matches("0"), "an hour ahead is not today");
+        assert!(matches("-1"));
+        assert!(!matches("+0"));
     }
 
     #[test]
     fn time_minutes_and_fields() {
         let mut m = meta();
         let now = 10_000;
-        m.atime = now - 5 * MIN;
+        m.atime = (now - 5 * MIN, 0);
         assert!(TimePred::atime("5", MIN).unwrap().matches(&m, now));
-        m.ctime = now - 3 * MIN;
+        m.ctime = (now - 3 * MIN, 0);
         assert!(TimePred::ctime("-5", MIN).unwrap().matches(&m, now));
     }
 
@@ -823,7 +826,7 @@ mod tests {
         let mut m = meta();
         m.nlink = 2;
         let p = Predicates {
-            links: Some(IdPred::parse("2").unwrap()),
+            links: vec![IdPred::parse("2").unwrap()],
             ..meta_p()
         };
         assert!(p.matches(&m, 0));
@@ -836,7 +839,7 @@ mod tests {
         let mut m = meta();
         m.ino = 4096;
         let p = Predicates {
-            inum: Some(IdPred::parse("+4000").unwrap()),
+            inum: vec![IdPred::parse("+4000").unwrap()],
             ..meta_p()
         };
         assert!(p.matches(&m, 0));
@@ -847,16 +850,48 @@ mod tests {
     #[test]
     fn newer_compares_against_reference_mtime() {
         let mut m = meta();
-        let p = Predicates { newer: vec![NewerPred::newer(1000)], ..meta_p() };
-        m.mtime = 1001;
+        let p = Predicates {
+            newer: vec![NewerPred::newer((1000, 500))],
+            ..meta_p()
+        };
+        m.mtime = (1001, 0);
         assert!(p.matches(&m, 0));
-        m.mtime = 1000; // strictly newer required
+        m.mtime = (1000, 500); // strictly newer required
         assert!(!p.matches(&m, 0));
+        m.mtime = (1000, 501); // sub-second differences count
+        assert!(p.matches(&m, 0));
+    }
+
+    #[test]
+    fn timestamp_orders_across_the_epoch() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let at = |ms| timestamp(UNIX_EPOCH - Duration::from_millis(ms));
+        assert_eq!(at(0), (0, 0));
+        assert_eq!(at(1000), (-1, 0));
+        assert_eq!(at(1500), (-2, 500_000_000));
+        assert!(at(1500) < at(1400) && at(1400) < at(1000));
+    }
+
+    #[test]
+    fn repeated_predicates_are_anded() {
+        let p = Predicates {
+            size: vec![
+                SizePred::parse("+1k").unwrap(),
+                SizePred::parse("-10k").unwrap(),
+            ],
+            ..meta_p()
+        };
+        let mut m = meta();
+        for (size, want) in [(100, false), (5000, true), (50_000, false)] {
+            m.size = size;
+            assert_eq!(p.matches(&m, 0), want, "size {size}");
+        }
     }
 
     #[test]
     fn newer_mask_requests_the_right_field() {
-        let p = Predicates { newer: vec![NewerPred::anewer(0)], ..meta_p() };
+        let p =
+            Predicates { newer: vec![NewerPred::anewer((0, 0))], ..meta_p() };
         assert_eq!(p.mask(), mask::ATIME);
     }
 
@@ -916,9 +951,9 @@ mod tests {
     #[test]
     fn predicates_mask_and_and_logic() {
         let p = Predicates {
-            size: Some(SizePred::parse("+0c").unwrap()),
+            size: vec![SizePred::parse("+0c").unwrap()],
             times: vec![TimePred::mtime("-1", DAY).unwrap()],
-            uid: Some(IdPred::exact(0)),
+            uid: vec![IdPred::exact(0)],
             ..Default::default()
         };
         assert!(p.is_active());
@@ -928,7 +963,7 @@ mod tests {
         let mut m = meta();
         m.size = 10;
         m.uid = 0;
-        m.mtime = 0;
+        m.mtime = (0, 0);
         // all three hold (size>0, mtime recent, uid 0)
         assert!(p.matches(&m, DAY / 2));
         // break the uid predicate

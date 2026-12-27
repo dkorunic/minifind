@@ -14,12 +14,29 @@ pub fn build_glob_set(
     patterns: Option<&[String]>,
     case_insensitive: bool,
 ) -> Result<GlobSet, Error> {
+    build_mixed_glob_set(patterns, &[], case_insensitive)
+}
+
+/// Like [`build_glob_set`], plus `ipatterns` that ignore case regardless of
+/// `case_insensitive` (`-iname` and friends).
+///
+/// # Errors
+///
+/// If any pattern is not a valid glob, or the set fails to compile.
+pub fn build_mixed_glob_set(
+    patterns: Option<&[String]>,
+    ipatterns: &[String],
+    case_insensitive: bool,
+) -> Result<GlobSet, Error> {
     let mut builder = GlobSetBuilder::new();
 
-    for p in patterns.into_iter().flatten() {
+    let patterns =
+        patterns.into_iter().flatten().map(|p| (p, case_insensitive));
+    for (p, ignore_case) in patterns.chain(ipatterns.iter().map(|p| (p, true)))
+    {
         builder.add(
             GlobBuilder::new(p)
-                .case_insensitive(case_insensitive)
+                .case_insensitive(ignore_case)
                 .build()
                 .context("Unable to parse and build glob pattern")?,
         );
@@ -76,6 +93,18 @@ mod tests {
         let gs = build_glob_set(Some(&patterns), true).unwrap();
         assert!(gs.is_match("main.rs"));
         assert!(gs.is_match("main.RS"));
+    }
+
+    #[test]
+    fn test_build_mixed_glob_set_scopes_case_to_each_pattern() {
+        let gs = build_mixed_glob_set(
+            Some(&["Exact".to_string()]),
+            &["Any".to_string()],
+            false,
+        )
+        .unwrap();
+        assert!(gs.is_match("Exact") && !gs.is_match("exact"));
+        assert!(gs.is_match("Any") && gs.is_match("aNY"));
     }
 
     #[test]

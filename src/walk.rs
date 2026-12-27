@@ -5,17 +5,19 @@
 //! engine over a `cfg`-split leaf (`unix`/`fallback`).
 
 use crate::args::Args;
-use crate::filetype::EntryType;
+use crate::filetype::{EntryType, FileType};
 use crate::meta::Meta;
 use crate::ratelimit::Limiter;
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use crossbeam_utils::Backoff;
 use globset::GlobSet;
 use std::ffi::OsStr;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 #[cfg(unix)]
 #[path = "walk/unix.rs"]
@@ -49,22 +51,60 @@ impl Entry {
     }
 }
 
+/// One directory on the path from a root, for symlink-loop detection. Linked
+/// upwards and shared by all descendants, so each directory costs one node
+/// rather than a copy of its whole chain.
+struct Ancestor {
+    id: (u64, u64),
+    parent: Option<Arc<Ancestor>>,
+}
+
+impl Ancestor {
+    /// Whether `id` is this directory or any above it.
+    fn contains(&self, id: (u64, u64)) -> bool {
+        std::iter::successors(Some(self), |a| a.parent.as_deref())
+            .any(|a| a.id == id)
+    }
+}
+
+impl Drop for Ancestor {
+    /// Unlinks iteratively: the default recursive drop could overflow a
+    /// worker's stack on a very deep tree.
+    fn drop(&mut self) {
+        let mut next = self.parent.take();
+        while let Some(mut a) = next.and_then(Arc::into_inner) {
+            next = a.parent.take();
+        }
+    }
+}
+
+/// How a task's directory is opened.
+enum Anchor {
+    /// A command-line root: opened by absolute path, and emits itself.
+    Root,
+    /// Relative to the parent directory's fd (the normal case).
+    Parent(Arc<platform::DirFd>),
+    /// By absolute path, after fd exhaustion made it give up its parent fd.
+    Path,
+}
+
 /// A directory-descent unit. The queue carries *only* directories (and
 /// followed symlink-dirs); non-directories are emitted inline by their
 /// parent's read loop and never become tasks.
 struct Task {
     path: PathBuf,
-    // Parent directory fd, shared as the `openat`/`statat` anchor for this
-    // child; `None` only for command-line roots (opened by absolute path).
-    parent: Option<Arc<platform::DirFd>>,
+    anchor: Anchor,
     // Whether to resolve a final symlink when opening (roots + followed
     // symlink-dirs); real subdirectories use `O_NOFOLLOW`.
     follow: bool,
     depth: usize,
     root_dev: u64,
-    // (dev, ino) of every ancestor directory; Some only when following
-    // symlinks, so the common path stays allocation-free.
-    ancestors: Option<Arc<Vec<(u64, u64)>>>,
+    // The directories above this one; tracked only when following symlinks, so
+    // the common path stays allocation-free.
+    ancestors: Option<Arc<Ancestor>>,
+    // fd-exhaustion retries since `WalkCtx::progress` last read `seen`
+    retries: u32,
+    seen: usize,
 }
 
 /// A lazy, leaf-relative metadata fetch handed to the visitor with each entry.
@@ -101,7 +141,7 @@ impl<'a> StatAt<'a> {
     ///
     /// Propagates the `statx`/`statat` failure if the entry can't be stat'd
     /// (vanished, or a permission or I/O error).
-    pub fn fetch(&self, mask: u32) -> std::io::Result<Meta> {
+    pub fn fetch(&self, mask: u32) -> io::Result<Meta> {
         match self.src {
             StatSrc::Child { dir, name } => {
                 platform::stat_at(dir, name, self.follow, mask)
@@ -133,52 +173,108 @@ impl<'a> StatAt<'a> {
     }
 }
 
-/// Immutable shared state for one `walk_parallel` run, bundled so the
-/// recursive worker functions keep small signatures.
+/// Counts traversal errors, printing each to stderr as it happens.
+#[derive(Default)]
+pub struct Errors(AtomicUsize);
+
+impl Errors {
+    /// Prints `err` for `path` and counts it.
+    pub fn report(&self, path: &Path, err: &io::Error) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        // not eprintln!, which panics when stderr is closed
+        let _ =
+            writeln!(io::stderr(), "minifind: '{}': {err}", path.display());
+    }
+
+    /// How many errors were reported.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Everything about a walk besides [`Args`] and its roots. The default is an
+/// unthrottled walk that hands every entry to the visitor.
+#[derive(Default)]
+pub struct WalkOpts<'a> {
+    /// Caps directories read per second.
+    pub limiter: Option<&'a Limiter>,
+    /// Drops entries by file name; a matched directory is pruned. Roots are
+    /// always kept.
+    pub exclude: Option<&'a GlobSet>,
+    /// Only entries whose file name matches reach the visitor.
+    pub name: Option<&'a GlobSet>,
+    /// Only entries of these types reach the visitor.
+    pub types: Option<FileType>,
+    /// Stops the walk once set, by anyone.
+    pub quit: Arc<AtomicBool>,
+    pub errors: Errors,
+}
+
+impl WalkOpts<'_> {
+    /// The name-only filters, cheapest first. Run before an entry's path is
+    /// built, so that a rejected entry costs no allocation.
+    fn wants(&self, name: &OsStr, ty: EntryType) -> bool {
+        self.types.is_none_or(|t| t.selects(ty))
+            && self.name.is_none_or(|g| g.is_match(name))
+    }
+}
+
+/// Shared state for one `walk_parallel` run, bundled so the worker functions
+/// keep small signatures.
 struct WalkCtx<'a> {
     args: &'a Args,
-    pending: &'a AtomicUsize,
-    quit: &'a AtomicBool,
-    limiter: Option<&'a Limiter>,
-    // matched against each child's file name; a matched dir is pruned
-    exclude: Option<&'a GlobSet>,
+    opts: &'a WalkOpts<'a>,
+    injector: Injector<Task>,
+    // tasks pushed but not yet fully processed; 0 is the termination signal
+    pending: AtomicUsize,
+    // directories currently open for reading: fds that will be released
+    reading: AtomicUsize,
+    // bumped whenever a task finishes or releases its parent fd
+    progress: AtomicUsize,
 }
 
 /// Walks `roots` in parallel, invoking a fresh per-thread visitor (from
-/// `make_visitor`) for every entry. Directory read/open errors are skipped.
+/// `make_visitor`) for every entry that passes `opts`. Unreadable directories
+/// are reported through `opts.errors` and skipped.
 pub fn walk_parallel<F, V>(
     args: &Args,
     roots: &[&Path],
-    limiter: Option<&Limiter>,
-    exclude: Option<&GlobSet>,
+    opts: &WalkOpts,
     make_visitor: F,
 ) where
     F: Fn() -> V + Sync,
     V: FnMut(Entry, &StatAt) -> WalkState + Send,
 {
     let n_workers = (args.threads - 1).max(1);
-    let injector = Injector::new();
-    // outstanding tasks (pushed but not yet fully processed); reaching 0 is
-    // the termination signal. `quit` is the early-stop signal (Quit visitor).
-    let pending = AtomicUsize::new(0);
-    let quit = AtomicBool::new(false);
+    let ctx = WalkCtx {
+        args,
+        opts,
+        injector: Injector::new(),
+        pending: AtomicUsize::new(0),
+        reading: AtomicUsize::new(0),
+        progress: AtomicUsize::new(0),
+    };
 
     for root in roots {
-        let Ok((dev, _ino)) = platform::path_id(root) else {
-            continue;
+        let dev = match platform::path_id(root) {
+            Ok((dev, _ino)) => dev,
+            Err(e) => {
+                opts.errors.report(root, &e);
+                continue;
+            }
         };
-        // Ancestors hold the parent chain only; `descend` appends each
-        // directory's own id before recursing, so a root starts empty.
-        let ancestors = args.follow_symlinks.then(|| Arc::new(Vec::new()));
-        pending.fetch_add(1, Ordering::SeqCst);
-        injector.push(Task {
+        ctx.pending.fetch_add(1, Ordering::SeqCst);
+        ctx.injector.push(Task {
             path: root.to_path_buf(),
-            parent: None,
-            // a root that is a symlink-to-dir is followed, like find(1).
+            anchor: Anchor::Root,
+            // a root that is a symlink-to-dir is always followed
             follow: true,
             depth: 0,
             root_dev: dev,
-            ancestors,
+            ancestors: None,
+            retries: 0,
+            seen: 0,
         });
     }
 
@@ -187,44 +283,52 @@ pub fn walk_parallel<F, V>(
     let stealers: Vec<Stealer<Task>> =
         workers.iter().map(Worker::stealer).collect();
 
-    let ctx =
-        WalkCtx { args, pending: &pending, quit: &quit, limiter, exclude };
-
     thread::scope(|scope| {
         for worker in workers {
             let ctx = &ctx;
-            let injector = &injector;
             let stealers = &stealers;
             let make_visitor = &make_visitor;
             scope.spawn(move || {
                 let mut visitor = make_visitor();
-                run_worker(ctx, &worker, injector, stealers, &mut visitor);
+                run_worker(ctx, &worker, stealers, &mut visitor);
             });
         }
     });
 }
 
+/// Idle sleep once spinning has not turned up work; doubles up to the maximum.
+/// `Backoff` alone only ever yields, which burns a whole core per idle worker
+/// while others are throttled or blocked.
+const MIN_NAP: Duration = Duration::from_micros(50);
+const MAX_NAP: Duration = Duration::from_millis(1);
+
 fn run_worker<V: FnMut(Entry, &StatAt) -> WalkState>(
     ctx: &WalkCtx,
     local: &Worker<Task>,
-    injector: &Injector<Task>,
     stealers: &[Stealer<Task>],
     visitor: &mut V,
 ) {
     let backoff = Backoff::new();
+    let mut nap = MIN_NAP;
     loop {
-        if ctx.quit.load(Ordering::Relaxed) {
+        if ctx.opts.quit.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(task) = find_task(local, injector, stealers) {
+        if let Some(task) = find_task(local, &ctx.injector, stealers) {
             backoff.reset();
-            process(ctx, &task, local, visitor);
+            nap = MIN_NAP;
+            process(ctx, task, local, visitor);
             ctx.pending.fetch_sub(1, Ordering::SeqCst);
         } else {
             if ctx.pending.load(Ordering::SeqCst) == 0 {
                 return;
             }
-            backoff.snooze();
+            if backoff.is_completed() {
+                thread::sleep(nap);
+                nap = (nap * 2).min(MAX_NAP);
+            } else {
+                backoff.snooze();
+            }
         }
     }
 }
@@ -245,132 +349,198 @@ fn find_task(
     })
 }
 
-/// Whether an entry of type `ty` is descended into (and so enqueued as a
-/// task): real directories always, symlinks only under `--follow`.
-fn descends_into(ty: EntryType, args: &Args) -> bool {
-    match ty {
-        EntryType::Dir => true,
-        EntryType::Symlink => args.follow_symlinks,
-        _ => false,
-    }
-}
-
 fn process<V: FnMut(Entry, &StatAt) -> WalkState>(
     ctx: &WalkCtx,
-    task: &Task,
+    task: Task,
     local: &Worker<Task>,
     visitor: &mut V,
 ) {
     // children are emitted by their parent's read loop; a root has none, so it
     // self-emits here (as Dir — a non-dir root just fails to open below)
-    if task.parent.is_none() {
+    if matches!(task.anchor, Anchor::Root) {
+        let entry = Entry {
+            path: task.path.clone(),
+            file_type: EntryType::Dir,
+            depth: task.depth,
+        };
         let stat = StatAt::root(&task.path, ctx.args.follow_symlinks);
-        if let WalkState::Quit = visitor(
-            Entry {
-                path: task.path.clone(),
-                file_type: EntryType::Dir,
-                depth: task.depth,
-            },
-            &stat,
-        ) {
-            ctx.quit.store(true, Ordering::Relaxed);
-            return;
+        if ctx.opts.wants(entry.file_name(), entry.file_type) {
+            if let WalkState::Quit = visitor(entry, &stat) {
+                ctx.opts.quit.store(true, Ordering::Relaxed);
+                return;
+            }
         }
     }
-    descend(ctx, task, local, visitor);
+    match descend(ctx, &task, local, visitor) {
+        Err(e) if platform::fd_exhausted(&e) => return retry(ctx, task, &e),
+        // gone or replaced since its parent was read: a race, not a failure
+        Err(e)
+            if !matches!(task.anchor, Anchor::Root)
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+        Err(e) => ctx.opts.errors.report(&task.path, &e),
+        Ok(()) => {}
+    }
+    ctx.progress.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Fruitless retries (about 1 ms apart) before fd exhaustion counts as
+/// permanent. Only reached when nothing in the walk holds or releases an fd.
+const MAX_RETRIES: u32 = 2000;
+
+/// Requeues a task that found no free fd. Queued tasks pin their parents' fds,
+/// so just waiting could deadlock: the task first releases its own and is
+/// reopened by absolute path (weaker TOCTOU, but complete).
+fn retry(ctx: &WalkCtx, mut task: Task, err: &io::Error) {
+    let progress = if matches!(task.anchor, Anchor::Path) {
+        thread::sleep(Duration::from_millis(1));
+        ctx.progress.load(Ordering::Relaxed)
+    } else {
+        task.anchor = Anchor::Path;
+        ctx.progress.fetch_add(1, Ordering::Relaxed) + 1
+    };
+    if progress != task.seen || ctx.reading.load(Ordering::Relaxed) > 0 {
+        task.seen = progress;
+        task.retries = 0;
+    } else if task.retries >= MAX_RETRIES {
+        ctx.opts.errors.report(&task.path, err);
+        return;
+    }
+    task.retries += 1;
+    ctx.pending.fetch_add(1, Ordering::SeqCst);
+    ctx.injector.push(task);
+}
+
+/// Opens a task's directory and reads it.
 fn descend<V: FnMut(Entry, &StatAt) -> WalkState>(
     ctx: &WalkCtx,
     task: &Task,
     local: &Worker<Task>,
     visitor: &mut V,
-) {
+) -> io::Result<()> {
     // At depth == max we still emit (the parent did) but never read children.
-    if let Some(max) = ctx.args.max_depth {
-        if task.depth >= max {
-            return;
+    if ctx.args.max_depth.is_some_and(|max| task.depth >= max) {
+        return Ok(());
+    }
+
+    // throttle one token per directory visited (a retry already paid); abort
+    // on shutdown
+    if let Some(limiter) = ctx.opts.limiter {
+        if !matches!(task.anchor, Anchor::Path)
+            && !limiter.acquire(&ctx.opts.quit)
+        {
+            return Ok(());
         }
     }
 
-    // throttle one token per directory visited; abort on shutdown
-    if let Some(limiter) = ctx.limiter {
-        if !limiter.acquire(ctx.quit) {
-            return;
-        }
-    }
-
-    // Roots open by absolute path; children open relative to the parent fd.
-    let opened = match &task.parent {
-        None => platform::open_root(&task.path, task.follow),
-        Some(parent) => {
+    let fd = match &task.anchor {
+        Anchor::Parent(parent) => {
             let leaf =
                 task.path.file_name().unwrap_or_else(|| task.path.as_os_str());
-            platform::open_child(parent, leaf, &task.path, task.follow)
+            platform::open_child(parent, leaf, task.follow)?
+        }
+        Anchor::Root | Anchor::Path => {
+            platform::open_path(&task.path, task.follow)?
         }
     };
-    let Ok(fd) = opened else {
-        return;
-    };
+    ctx.reading.fetch_add(1, Ordering::Relaxed);
+    let res = read_dir(ctx, task, fd, local, visitor);
+    ctx.reading.fetch_sub(1, Ordering::Relaxed);
+    res
+}
+
+/// Emits every entry of the open directory `fd` inline, enqueueing a descend
+/// task only for dirs / followed symlink-dirs.
+fn read_dir<V: FnMut(Entry, &StatAt) -> WalkState>(
+    ctx: &WalkCtx,
+    task: &Task,
+    fd: platform::DirFd,
+    local: &Worker<Task>,
+    visitor: &mut V,
+) -> io::Result<()> {
     // anchors this dir's children; refcounting frees the fd once its last
     // still-queued subdir is opened
     let dir = Arc::new(fd);
-    let Ok((dev, ino)) = platform::dir_id(&dir) else {
-        return;
-    };
+    let (dev, ino) = platform::dir_id(&dir)?;
     if ctx.args.one_filesystem && dev != task.root_dev {
-        return;
+        return Ok(());
     }
     if let Some(anc) = &task.ancestors {
-        if anc.contains(&(dev, ino)) {
-            return; // symlink cycle
+        if anc.contains((dev, ino)) {
+            return Ok(()); // symlink cycle
         }
     }
-    let child_ancestors = task.ancestors.as_ref().map(|a| {
-        let mut v = (**a).clone();
-        v.push((dev, ino));
-        Arc::new(v)
+    let child_ancestors = ctx.args.follow_symlinks.then(|| {
+        Arc::new(Ancestor { id: (dev, ino), parent: task.ancestors.clone() })
     });
     let child_depth = task.depth + 1;
     // skip subdir tasks that can't read (depth >= max); they'd only pin the fd
     let enqueue_children =
         ctx.args.max_depth.is_none_or(|max| child_depth < max);
 
-    // emit every entry inline; enqueue a descend task only for dirs / followed
-    // symlink-dirs
     let follow = ctx.args.follow_symlinks;
-    let _ = platform::for_each_entry(&dir, &task.path, |path, leaf, ty| {
-        // --exclude: skip the entry; a matched dir prunes the subtree (no
-        // task → no opendir). Roots never reach here, so are always kept.
-        if let Some(ex) = ctx.exclude {
-            if ex.is_match(leaf) {
-                return true;
-            }
-        }
-        // compute before `path` moves into Entry; only descenders clone it
-        let descend_path = (enqueue_children && descends_into(ty, ctx.args))
-            .then(|| path.clone());
-        // `leaf` anchors the lazy statx on the parent fd
-        let stat = StatAt::child(&dir, leaf, follow);
-        if let WalkState::Quit =
-            visitor(Entry { path, file_type: ty, depth: child_depth }, &stat)
-        {
-            ctx.quit.store(true, Ordering::Relaxed);
+    platform::for_each_entry(&dir, |leaf, mut ty| {
+        // here rather than in the visitor, which filtered entries never reach
+        if ctx.opts.quit.load(Ordering::Relaxed) {
             return false;
         }
-        if let Some(child_path) = descend_path {
+        // --exclude: skip the entry; a matched dir prunes the subtree (no
+        // task → no opendir). Roots never reach here, so are always kept.
+        if ctx.opts.exclude.is_some_and(|ex| ex.is_match(leaf)) {
+            return true;
+        }
+        // when following, a symlink counts as its target; a broken one stays
+        // a symlink (both like find -L)
+        let is_link = ty == EntryType::Symlink;
+        if is_link && follow {
+            ty = platform::type_at(&dir, leaf, true).unwrap_or(ty);
+        }
+        let wanted = ctx.opts.wants(leaf, ty);
+        let descend = enqueue_children && ty == EntryType::Dir;
+        if !wanted && !descend {
+            return true;
+        }
+        let path = join(&task.path, leaf);
+        // only a dir that is both emitted and descended needs its path twice
+        let child_path = if wanted {
+            let child_path = descend.then(|| path.clone());
+            let entry = Entry { path, file_type: ty, depth: child_depth };
+            // `leaf` anchors the lazy statx on the parent fd
+            let stat = StatAt::child(&dir, leaf, follow);
+            if let WalkState::Quit = visitor(entry, &stat) {
+                ctx.opts.quit.store(true, Ordering::Relaxed);
+                return false;
+            }
+            child_path
+        } else {
+            Some(path)
+        };
+        if let Some(path) = child_path {
             ctx.pending.fetch_add(1, Ordering::SeqCst);
             local.push(Task {
-                path: child_path,
-                parent: Some(Arc::clone(&dir)),
-                follow: ty == EntryType::Symlink,
+                path,
+                anchor: Anchor::Parent(Arc::clone(&dir)),
+                follow: is_link,
                 depth: child_depth,
                 root_dev: task.root_dev,
                 ancestors: child_ancestors.clone(),
+                retries: 0,
+                seen: 0,
             });
         }
         true
-    });
+    })
+}
+
+/// `parent.join(leaf)` in one exactly-sized allocation instead of two.
+fn join(parent: &Path, leaf: &OsStr) -> PathBuf {
+    let mut p =
+        PathBuf::with_capacity(parent.as_os_str().len() + 1 + leaf.len());
+    p.push(parent);
+    p.push(leaf);
+    p
 }
 
 #[cfg(test)]
@@ -378,11 +548,6 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use tempfile::TempDir;
-
-    // Serializes tests that touch the process-global absolute-fallback seam
-    // (a force toggle + counter) so cargo's parallel test threads don't race.
-    #[cfg(unix)]
-    static SEAM_LOCK: Mutex<()> = Mutex::new(());
 
     fn base_args(threads: usize) -> Args {
         Args {
@@ -401,6 +566,9 @@ mod tests {
             file_type: vec![],
             meta: crate::meta::Predicates::default(),
             path_glob: None,
+            iname: vec![],
+            ipath_glob: vec![],
+            ilname: vec![],
             lname: None,
             access: 0,
             exclude: None,
@@ -410,7 +578,7 @@ mod tests {
 
     fn collect(args: &Args, roots: &[&Path]) -> Vec<PathBuf> {
         let sink = Mutex::new(Vec::new());
-        walk_parallel(args, roots, None, None, || {
+        walk_parallel(args, roots, &WalkOpts::default(), || {
             |e: Entry, _: &StatAt| {
                 sink.lock().unwrap().push(e.path);
                 WalkState::Continue
@@ -423,7 +591,7 @@ mod tests {
     // stamped on it (0 = root, 1 = its children, …).
     fn collect_depths(args: &Args, roots: &[&Path]) -> Vec<(PathBuf, usize)> {
         let sink = Mutex::new(Vec::new());
-        walk_parallel(args, roots, None, None, || {
+        walk_parallel(args, roots, &WalkOpts::default(), || {
             |e: Entry, _: &StatAt| {
                 sink.lock().unwrap().push((e.path, e.depth));
                 WalkState::Continue
@@ -543,13 +711,62 @@ mod tests {
         assert!(got.iter().any(|p| p.ends_with("a")));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn symlink_cycle_is_cut_at_any_distance() {
+        // links back to the parent, a middle ancestor and the root, plus one
+        // to a sibling, which is no cycle and must be descended
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::create_dir(root.join("side")).unwrap();
+        std::fs::write(root.join("side/f"), b"x").unwrap();
+        for (to, link) in [("", "up"), ("a", "mid"), ("side", "sib")] {
+            std::os::unix::fs::symlink(
+                root.join(to),
+                root.join("a/b/c").join(link),
+            )
+            .unwrap();
+        }
+        let mut args = base_args(4);
+        args.follow_symlinks = true;
+        let mut got = collect(&args, &[root]);
+        got.sort();
+        let mut want = vec![root.to_path_buf()];
+        want.extend(
+            [
+                "a",
+                "a/b",
+                "a/b/c",
+                "a/b/c/mid",
+                "a/b/c/sib",
+                "a/b/c/sib/f",
+                "a/b/c/up",
+                "side",
+                "side/f",
+            ]
+            .map(|p| root.join(p)),
+        );
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn long_ancestor_chain_drops_without_overflow() {
+        let mut chain = None;
+        for i in 0..1_000_000 {
+            chain = Some(Arc::new(Ancestor { id: (0, i), parent: chain }));
+        }
+        assert!(chain.as_ref().unwrap().contains((0, 0)));
+        drop(chain);
+    }
+
     // Like `collect`, but keeps each entry's classified type.
     fn collect_typed(
         args: &Args,
         roots: &[&Path],
     ) -> Vec<(PathBuf, EntryType)> {
         let sink = Mutex::new(Vec::new());
-        walk_parallel(args, roots, None, None, || {
+        walk_parallel(args, roots, &WalkOpts::default(), || {
             |e: Entry, _: &StatAt| {
                 sink.lock().unwrap().push((e.path, e.file_type));
                 WalkState::Continue
@@ -697,7 +914,8 @@ mod tests {
             crate::glob::build_glob_set(Some(&pats), args.case_insensitive)
                 .unwrap();
         let sink = Mutex::new(Vec::new());
-        walk_parallel(args, roots, None, Some(&set), || {
+        let opts = WalkOpts { exclude: Some(&set), ..Default::default() };
+        walk_parallel(args, roots, &opts, || {
             |e: Entry, _: &StatAt| {
                 sink.lock().unwrap().push(e.path);
                 WalkState::Continue
@@ -768,49 +986,83 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn normal_walk_takes_no_absolute_fallback() {
-        // Healthy fd budget: every child must be opened relative to its
-        // parent fd; the absolute-path fallback must never fire.
-        let _guard = SEAM_LOCK.lock().unwrap();
-        platform::reset_abs_fallback_count();
-        let tmp = TempDir::new().unwrap();
-        std::fs::create_dir_all(tmp.path().join("a/b/c")).unwrap();
-        std::fs::write(tmp.path().join("a/b/c/deep.txt"), b"x").unwrap();
-        std::fs::write(tmp.path().join("top.txt"), b"x").unwrap();
-        let _ = collect(&base_args(4), &[tmp.path()]);
-        assert_eq!(
-            platform::abs_fallback_count(),
-            0,
-            "normal walk must anchor every open on the parent fd"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn absolute_fallback_walk_is_complete() {
-        // Force the EMFILE fallback path for every child open and assert the
-        // emitted set is identical to a normal (anchored) walk.
-        let _guard = SEAM_LOCK.lock().unwrap();
+    fn fd_exhaustion_retry_is_complete() {
+        // Every anchored open fails with EMFILE, so each task must release its
+        // parent fd and be retried by path. The seam is process-global, but
+        // tests running alongside only take the same (complete) retry path.
         let tmp = TempDir::new().unwrap();
         std::fs::create_dir_all(tmp.path().join("a/b")).unwrap();
         std::fs::create_dir(tmp.path().join("a/sib")).unwrap();
         std::fs::write(tmp.path().join("a/b/deep.txt"), b"x").unwrap();
         std::fs::write(tmp.path().join("a/sib/s.txt"), b"x").unwrap();
-        std::fs::write(tmp.path().join("top.txt"), b"x").unwrap();
 
-        let mut expected = collect(&base_args(4), &[tmp.path()]);
-        expected.sort();
-
-        platform::set_force_abs_fallback(true);
+        platform::FORCE_FD_EXHAUSTION.store(true, Ordering::Relaxed);
         let mut got = collect(&base_args(4), &[tmp.path()]);
-        platform::set_force_abs_fallback(false);
+        platform::FORCE_FD_EXHAUSTION.store(false, Ordering::Relaxed);
         got.sort();
 
-        assert_eq!(got, expected, "fallback path must be complete");
-        assert!(
-            platform::abs_fallback_count() > 0,
-            "the forced fallback must actually have fired"
-        );
+        let mut expected: Vec<PathBuf> =
+            ["", "a", "a/b", "a/b/deep.txt", "a/sib", "a/sib/s.txt"]
+                .iter()
+                .map(|p| tmp.path().join(p))
+                .collect();
+        expected[0] = tmp.path().to_path_buf();
+        assert_eq!(got, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follow_reports_the_target_type() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("f"), b"x").unwrap();
+        std::fs::create_dir(tmp.path().join("d")).unwrap();
+        for (to, link) in [("f", "lf"), ("d", "ld"), ("gone", "lb")] {
+            std::os::unix::fs::symlink(to, tmp.path().join(link)).unwrap();
+        }
+        let mut args = base_args(4);
+        args.follow_symlinks = true;
+        let got = collect_typed(&args, &[tmp.path()]);
+        let ty = |n: &str| got.iter().find(|(p, _)| p.ends_with(n)).unwrap().1;
+        assert_eq!(ty("lf"), EntryType::File);
+        assert_eq!(ty("ld"), EntryType::Dir);
+        assert_eq!(ty("lb"), EntryType::Symlink, "broken link stays a link");
+    }
+
+    #[test]
+    fn name_and_type_filters_still_descend() {
+        // "a" is rejected by both filters but must be walked regardless
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("a/x.rs")).unwrap();
+        std::fs::write(tmp.path().join("a/x.rs/y.rs"), b"x").unwrap();
+        std::fs::write(tmp.path().join("a/z.txt"), b"x").unwrap();
+        let name = crate::glob::build_glob_set(Some(&["*.rs".into()]), false)
+            .unwrap();
+        let types = FileType::new(&[crate::args::FileType::File]);
+        let opts = WalkOpts {
+            name: Some(&name),
+            types: Some(types),
+            ..Default::default()
+        };
+        let sink = Mutex::new(Vec::new());
+        walk_parallel(&base_args(4), &[tmp.path()], &opts, || {
+            |e: Entry, _: &StatAt| {
+                sink.lock().unwrap().push(e.path);
+                WalkState::Continue
+            }
+        });
+        let got = sink.into_inner().unwrap();
+        assert_eq!(got, vec![tmp.path().join("a/x.rs/y.rs")]);
+    }
+
+    #[test]
+    fn missing_root_is_reported() {
+        let tmp = TempDir::new().unwrap();
+        let gone = tmp.path().join("gone");
+        let opts = WalkOpts::default();
+        walk_parallel(&base_args(2), &[&gone], &opts, || {
+            |_: Entry, _: &StatAt| WalkState::Continue
+        });
+        assert_eq!(opts.errors.count(), 1);
     }
 
     #[test]
@@ -831,8 +1083,7 @@ mod tests {
         walk_parallel(
             &base_args(4),
             &[tmp.path()],
-            Some(&limiter),
-            None,
+            &WalkOpts { limiter: Some(&limiter), ..Default::default() },
             || {
                 |e: Entry, _: &StatAt| {
                     sink.lock().unwrap().push(e.path);

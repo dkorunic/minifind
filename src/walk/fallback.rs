@@ -10,7 +10,7 @@
 //! hash of the canonical path so symlink-loop detection still works.
 
 use crate::filetype::EntryType;
-use crate::meta::Meta;
+use crate::meta::{self, Meta};
 use std::ffi::OsStr;
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -32,20 +32,39 @@ pub(crate) fn path_id(path: &Path) -> io::Result<(u64, u64)> {
     Ok((0, path_hash(path)))
 }
 
-pub(crate) fn open_root(path: &Path, _follow: bool) -> io::Result<DirFd> {
+pub(crate) fn open_path(path: &Path, _follow: bool) -> io::Result<DirFd> {
     let _ = std::fs::read_dir(path)?;
     Ok(path.to_path_buf())
 }
 
-/// Opens a child directory. With no parent fd to anchor on, this resolves the
-/// full path directly (the parent anchor and leaf are unused on this leaf).
+/// Opens a child directory by joining it onto the parent path (there is no fd
+/// to anchor on here).
 pub(crate) fn open_child(
-    _parent: &DirFd,
-    _leaf: &OsStr,
-    full: &Path,
+    parent: &DirFd,
+    leaf: &OsStr,
     follow: bool,
 ) -> io::Result<DirFd> {
-    open_root(full, follow)
+    open_path(&parent.join(leaf), follow)
+}
+
+/// No fds are held between directories here, so there is nothing to retry.
+pub(crate) fn fd_exhausted(_err: &io::Error) -> bool {
+    false
+}
+
+/// An entry's type; `follow` yields the type of a symlink's target.
+pub(crate) fn type_at(
+    dir: &DirFd,
+    name: &OsStr,
+    follow: bool,
+) -> io::Result<EntryType> {
+    let path = dir.join(name);
+    let md = if follow {
+        std::fs::metadata(path)?
+    } else {
+        std::fs::symlink_metadata(path)?
+    };
+    Ok(map_type(md.file_type()))
 }
 
 pub(crate) fn dir_id(d: &DirFd) -> io::Result<(u64, u64)> {
@@ -54,23 +73,21 @@ pub(crate) fn dir_id(d: &DirFd) -> io::Result<(u64, u64)> {
 
 pub(crate) fn for_each_entry(
     d: &DirFd,
-    parent: &Path,
-    mut f: impl FnMut(PathBuf, &OsStr, EntryType) -> bool,
+    mut f: impl FnMut(&OsStr, EntryType) -> bool,
 ) -> io::Result<()> {
     for entry in std::fs::read_dir(d)? {
         let entry = entry?;
         let name = entry.file_name();
-        let path = parent.join(&name);
         let ty = match entry.file_type() {
             Ok(ft) => map_type(ft),
             // DT_UNKNOWN equivalent: resolve the entry's own type; skip on
             // failure.
-            Err(_) => match std::fs::symlink_metadata(&path) {
-                Ok(m) => map_type(m.file_type()),
+            Err(_) => match type_at(d, &name, false) {
+                Ok(t) => t,
                 Err(_) => continue,
             },
         };
-        if !f(path, &name, ty) {
+        if !f(&name, ty) {
             break;
         }
     }
@@ -103,16 +120,14 @@ fn meta_of(path: &Path, follow: bool) -> io::Result<Meta> {
     } else {
         std::fs::symlink_metadata(path)?
     };
-    let secs = |t: io::Result<std::time::SystemTime>| -> i64 {
-        t.ok()
-            .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs() as i64)
+    let time = |t: io::Result<std::time::SystemTime>| {
+        t.map_or((0, 0), meta::timestamp)
     };
     Ok(Meta {
         size: md.len(),
-        mtime: secs(md.modified()),
-        ctime: secs(md.created()),
-        atime: secs(md.accessed()),
+        mtime: time(md.modified()),
+        ctime: time(md.created()),
+        atime: time(md.accessed()),
         // mode/uid/gid/nlink/ino need Unix metadata; those predicates are
         // rejected at parse off-Unix, so zero placeholders are never read.
         mode: 0,
