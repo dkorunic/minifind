@@ -1,6 +1,6 @@
 [package]
 name = "minifind"
-version = "0.10.2"
+version = "0.11.0"
 authors = ["Dinko Korunic <dinko.korunic@gmail.com>"]
 categories = ["command-line-utilities"]
 description = "Fast, parallel find(1) reimplementation in Rust: a work-stealing directory walker with find-compatible predicates"
