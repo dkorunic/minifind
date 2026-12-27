@@ -69,7 +69,7 @@
 
         <Package Id='*'
             Keywords='Installer'
-            Description='minimal find reimplementation'
+            Description='Fast, parallel find(1) reimplementation in Rust: a work-stealing directory walker with find-compatible predicates'
             Manufacturer='Dinko Korunic'
             InstallerVersion='450'
             Languages='1033'
