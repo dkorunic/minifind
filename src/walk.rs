@@ -85,7 +85,9 @@ enum Anchor {
     /// Relative to the parent directory's fd (the normal case).
     Parent(Arc<platform::DirFd>),
     /// By absolute path, after fd exhaustion made it give up its parent fd.
-    Path,
+    /// `id` is the directory seen through that fd (`None` for a root), so a
+    /// path swapped in the meantime is detected.
+    Path { id: Option<(u64, u64)> },
 }
 
 /// A directory-descent unit. The queue carries *only* directories (and
@@ -173,6 +175,13 @@ impl<'a> StatAt<'a> {
     }
 }
 
+impl Task {
+    /// The name to open relative to the parent fd.
+    fn leaf(&self) -> &OsStr {
+        self.path.file_name().unwrap_or_else(|| self.path.as_os_str())
+    }
+}
+
 /// Counts traversal errors, printing each to stderr as it happens.
 #[derive(Default)]
 pub struct Errors(AtomicUsize);
@@ -181,9 +190,10 @@ impl Errors {
     /// Prints `err` for `path` and counts it.
     pub fn report(&self, path: &Path, err: &io::Error) {
         self.0.fetch_add(1, Ordering::Relaxed);
-        // not eprintln!, which panics when stderr is closed
-        let _ =
-            writeln!(io::stderr(), "minifind: '{}': {err}", path.display());
+        // Debug-quoted, so a hostile name can't smuggle terminal escapes or
+        // fake lines; not eprintln!, which panics when stderr is closed
+        #[allow(clippy::unnecessary_debug_formatting)]
+        let _ = writeln!(io::stderr(), "minifind: {path:?}: {err}");
     }
 
     /// How many errors were reported.
@@ -392,14 +402,30 @@ const MAX_RETRIES: u32 = 2000;
 
 /// Requeues a task that found no free fd. Queued tasks pin their parents' fds,
 /// so just waiting could deadlock: the task first releases its own and is
-/// reopened by absolute path (weaker TOCTOU, but complete).
+/// reopened by absolute path, checked to still be the same directory.
 fn retry(ctx: &WalkCtx, mut task: Task, err: &io::Error) {
-    let progress = if matches!(task.anchor, Anchor::Path) {
+    let id = match &task.anchor {
+        Anchor::Path { .. } => None,
+        Anchor::Root => Some(None),
+        Anchor::Parent(parent) => {
+            match platform::id_at(parent, task.leaf(), task.follow) {
+                Ok(id) => Some(Some(id)),
+                Err(e) => {
+                    // vanished: a race, as in `process`
+                    if e.kind() != io::ErrorKind::NotFound {
+                        ctx.opts.errors.report(&task.path, &e);
+                    }
+                    return;
+                }
+            }
+        }
+    };
+    let progress = if let Some(id) = id {
+        task.anchor = Anchor::Path { id };
+        ctx.progress.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
         thread::sleep(Duration::from_millis(1));
         ctx.progress.load(Ordering::Relaxed)
-    } else {
-        task.anchor = Anchor::Path;
-        ctx.progress.fetch_add(1, Ordering::Relaxed) + 1
     };
     if progress != task.seen || ctx.reading.load(Ordering::Relaxed) > 0 {
         task.seen = progress;
@@ -428,7 +454,7 @@ fn descend<V: FnMut(Entry, &StatAt) -> WalkState>(
     // throttle one token per directory visited (a retry already paid); abort
     // on shutdown
     if let Some(limiter) = ctx.opts.limiter {
-        if !matches!(task.anchor, Anchor::Path)
+        if !matches!(task.anchor, Anchor::Path { .. })
             && !limiter.acquire(&ctx.opts.quit)
         {
             return Ok(());
@@ -437,11 +463,9 @@ fn descend<V: FnMut(Entry, &StatAt) -> WalkState>(
 
     let fd = match &task.anchor {
         Anchor::Parent(parent) => {
-            let leaf =
-                task.path.file_name().unwrap_or_else(|| task.path.as_os_str());
-            platform::open_child(parent, leaf, task.follow)?
+            platform::open_child(parent, task.leaf(), task.follow)?
         }
-        Anchor::Root | Anchor::Path => {
+        Anchor::Root | Anchor::Path { .. } => {
             platform::open_path(&task.path, task.follow)?
         }
     };
@@ -464,6 +488,11 @@ fn read_dir<V: FnMut(Entry, &StatAt) -> WalkState>(
     // still-queued subdir is opened
     let dir = Arc::new(fd);
     let (dev, ino) = platform::dir_id(&dir)?;
+    if let Anchor::Path { id: Some(id) } = task.anchor {
+        if id != (dev, ino) {
+            return Err(io::Error::other("replaced during the walk"));
+        }
+    }
     if ctx.args.one_filesystem && dev != task.root_dev {
         return Ok(());
     }
@@ -1052,6 +1081,47 @@ mod tests {
         });
         let got = sink.into_inner().unwrap();
         assert_eq!(got, vec![tmp.path().join("a/x.rs/y.rs")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_reopen_rejects_a_replaced_directory() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join("d")).unwrap();
+        std::fs::write(tmp.path().join("d/f"), b"x").unwrap();
+        let path = tmp.path().join("d");
+        let real = platform::path_id(&path).unwrap();
+        // (expected identity, entries seen, errors)
+        for (id, seen, errors) in [(real, 1, 0), ((real.0, real.1 ^ 1), 0, 1)]
+        {
+            let args = base_args(2);
+            let opts = WalkOpts::default();
+            let ctx = WalkCtx {
+                args: &args,
+                opts: &opts,
+                injector: Injector::new(),
+                pending: AtomicUsize::new(1),
+                reading: AtomicUsize::new(0),
+                progress: AtomicUsize::new(0),
+            };
+            let task = Task {
+                path: path.clone(),
+                anchor: Anchor::Path { id: Some(id) },
+                follow: false,
+                depth: 1,
+                root_dev: real.0,
+                ancestors: None,
+                retries: 0,
+                seen: 0,
+            };
+            let mut n = 0;
+            let mut visitor = |_: Entry, _: &StatAt| {
+                n += 1;
+                WalkState::Continue
+            };
+            process(&ctx, task, &Worker::new_lifo(), &mut visitor);
+            assert_eq!((n, opts.errors.count()), (seen, errors));
+        }
     }
 
     #[test]

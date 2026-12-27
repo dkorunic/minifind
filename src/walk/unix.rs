@@ -79,6 +79,17 @@ pub(crate) fn open_child(
     Ok(fs::openat(parent, leaf, dir_flags(follow), Mode::empty())?)
 }
 
+/// `(dev, ino)` of a child, relative to its parent's fd; needs no new fd.
+#[allow(clippy::cast_sign_loss)]
+pub(crate) fn id_at(
+    dir: &DirFd,
+    name: &OsStr,
+    follow: bool,
+) -> io::Result<(u64, u64)> {
+    let st = fs::statat(dir, name, stat_flags(follow))?;
+    Ok((st.st_dev as u64, st.st_ino as u64))
+}
+
 /// `(dev, ino)` of an open directory (for same-fs and loop checks). Widening
 /// is an identity token, as in [`path_id`].
 #[allow(clippy::cast_sign_loss)]

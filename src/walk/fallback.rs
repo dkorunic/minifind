@@ -67,6 +67,14 @@ pub(crate) fn type_at(
     Ok(map_type(md.file_type()))
 }
 
+pub(crate) fn id_at(
+    dir: &DirFd,
+    name: &OsStr,
+    _follow: bool,
+) -> io::Result<(u64, u64)> {
+    path_id(&dir.join(name))
+}
+
 pub(crate) fn dir_id(d: &DirFd) -> io::Result<(u64, u64)> {
     Ok((0, path_hash(d)))
 }

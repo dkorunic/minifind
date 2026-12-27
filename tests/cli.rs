@@ -108,6 +108,26 @@ fn full_disk_exits_nonzero() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("write error"));
 }
 
+#[test]
+fn control_characters_in_errors_are_escaped() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root can read everything
+    }
+    let tmp = TempDir::new().unwrap();
+    let locked = tmp.path().join("a\x1b[2Jb\nminifind: fake");
+    std::fs::create_dir(&locked).unwrap();
+    let mode = std::fs::Permissions::from_mode;
+    std::fs::set_permissions(&locked, mode(0o000)).unwrap();
+    let out = output(tmp.path(), &[]);
+    std::fs::set_permissions(&locked, mode(0o755)).unwrap();
+
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("fake") && !err.contains('\x1b'), "{err:?}");
+    assert_eq!(err.lines().count(), 1, "{err:?}");
+}
+
 /// A comb: siblings at every level keep each level's fd pinned.
 fn comb() -> (TempDir, usize) {
     let tmp = TempDir::new().unwrap();
