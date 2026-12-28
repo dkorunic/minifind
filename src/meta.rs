@@ -355,7 +355,7 @@ fn parse_symbolic_mode(s: &str) -> Result<u32, Error> {
         if who & 0b001 != 0 {
             bits |= rwx;
         }
-        if t {
+        if t && who & 0b001 != 0 {
             bits |= 0o1000;
         }
         match op {
@@ -937,6 +937,11 @@ mod tests {
         assert!(PermPred::parse("u+s").unwrap().matches(0o4000));
         // sticky bit
         assert!(PermPred::parse("/+t").unwrap().matches(0o1000));
+        assert!(PermPred::parse("u+t").unwrap().matches(0));
+        assert!(PermPred::parse("g+t").unwrap().matches(0));
+        assert!(PermPred::parse("o+t,u-t").unwrap().matches(0o1000));
+        assert!(PermPred::parse("o+t,g-t").unwrap().matches(0o1000));
+        assert!(PermPred::parse("o+t,o-t").unwrap().matches(0));
         assert!(PermPred::parse("bad?").is_err());
     }
 
